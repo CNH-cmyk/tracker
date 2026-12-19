@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运动记录</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 16px; background: #f5f5f5; }
+  h1 { font-size: 20px; text-align: center; }
+  .card { background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  .num { font-size: 40px; font-weight: bold; text-align: center; margin: 8px 0; }
+  .sub { text-align: center; color: #666; font-size: 14px; }
+  button { font-size: 20px; padding: 14px; width: 100%; border-radius: 10px;
+           border: 2px solid #333; background: #fff; margin-top: 10px; }
+  button.start { background: #2e7d32; color: #fff; border-color: #2e7d32; }
+  button.stop  { background: #c62828; color: #fff; border-color: #c62828; }
+  input, select { font-size: 16px; padding: 10px; width: 100%; box-sizing: border-box;
+                  border: 1px solid #bbb; border-radius: 8px; margin-top: 6px; }
+  .tip { color: #777; font-size: 13px; line-height: 1.6; }
+  .ok { color: #2e7d32; }
+  .err { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>运动记录</h1>
+
+<div class="card">
+  <div class="num" id="dist">0.00 km</div>
+  <div class="sub" id="time">00:00</div>
+  <div class="sub" id="state">未开始</div>
+  <button id="btnStart" class="start" onclick="start()">开始记录</button>
+  <button id="btnStop" class="stop" onclick="stop()" style="display:none">结束并上传</button>
+</div>
+
+<div class="card">
+  <label>运动类型</label>
+  <select id="sport">
+    <option value="walk">步行</option>
+    <option value="run">跑步</option>
+    <option value="ride">骑行</option>
+  </select>
+  <label style="display:block;margin-top:10px">标题</label>
+  <input id="title" placeholder="例如：傍晚健走">
+  <div class="tip" id="msg"></div>
+</div>
+
+<div class="card">
+  <div class="tip">Supabase 设置（只填一次，存在手机浏览器里）</div>
+  <input id="cfgUrl" placeholder="https://xxxx.supabase.co">
+  <input id="cfgKey" placeholder="anon public key">
+  <input id="cfgToken" placeholder="x-app-token（你自己设的口令）">
+  <button onclick="saveCfg()">保存设置</button>
+</div>
+
+<script>
+// ============================================================================
+// 配置：存在 localStorage，避免每次输入
+// ============================================================================
+function loadCfg() {
+  document.getElementById('cfgUrl').value   = localStorage.getItem('sb_url')   || '';
+  document.getElementById('cfgKey').value   = localStorage.getItem('sb_key')   || '';
+  document.getElementById('cfgToken').value = localStorage.getItem('sb_token') || '';
+}
+function saveCfg() {
+  localStorage.setItem('sb_url',   document.getElementById('cfgUrl').value.trim());
+  localStorage.setItem('sb_key',   document.getElementById('cfgKey').value.trim());
+  localStorage.setItem('sb_token', document.getElementById('cfgToken').value.trim());
+  msg('设置已保存', true);
+}
+loadCfg();
+
+function msg(t, ok) {
+  const el = document.getElementById('msg');
+  el.textContent = t;
+  el.className = 'tip ' + (ok ? 'ok' : 'err');
+}
+
+// ============================================================================
+// 记录状态
+// ============================================================================
+let watchId = null;
+let track = [];          // [[lat, lng, alt, t秒], ...]
+let startedAt = null;    // Date
+let timer = null;
+let wakeLock = null;
+let running = false;
+
+// 两点之间的距离（米），等距圆柱近似，够用
+function distance(a, b) {
+  const R = 6371000;
+  const dLat = (b[0] - a[0]) * Math.PI / 180;
+  const dLng = (b[1] - a[1]) * Math.PI / 180 * Math.cos(a[0] * Math.PI / 180);
+  return R * Math.hypot(dLat, dLng);
+}
+
+function totalDistance() {
+  let d = 0;
+  for (let i = 1; i < track.length; i++) d += distance(track[i - 1], track[i]);
+  return d;
+}
+
+function fmtTime(sec) {
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+
+function refresh() {
+  const sec = startedAt ? Math.floor((Date.now() - startedAt) / 1000) : 0;
+  document.getElementById('dist').textContent = (totalDistance() / 1000).toFixed(2) + ' km';
+  document.getElementById('time').textContent = fmtTime(sec);
+}
+
+// ============================================================================
+// 开始 / 结束
+// ============================================================================
+async function start() {
+  if (!navigator.geolocation) { msg('浏览器不支持定位'); return; }
+
+  track = [];
+  startedAt = new Date();
+  running = true;
+  document.getElementById('btnStart').style.display = 'none';
+  document.getElementById('btnStop').style.display = 'block';
+  document.getElementById('state').textContent = '定位中…';
+  msg('');
+
+  // 保持屏幕常亮（部分浏览器支持）
+  try {
+    if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen');
+  } catch (e) {}
+
+  watchId = navigator.geolocation.watchPosition(function (pos) {
+    const c = pos.coords;
+    const t = Math.round((Date.now() - startedAt) / 1000);
+    const p = [c.latitude, c.longitude, c.altitude || 0, t];
+
+    // 过滤明显漂移的点：移动距离 > 30m 且速度 > 10m/s 就丢掉
+    if (track.length) {
+      const last = track[track.length - 1];
+      const dt = Math.max(1, t - last[3]);
+      if (distance(last, p) > 30 && distance(last, p) / dt > 10) return;
+    }
+
+    track.push(p);
+    document.getElementById('state').textContent =
+      '记录中 · ' + track.length + ' 个点';
+    refresh();
+  }, function (err) {
+    document.getElementById('state').textContent = '定位失败：' + err.message;
+  }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 });
+
+  timer = setInterval(refresh, 1000);
+}
+
+async function stop() {
+  if (!running) return;
+  running = false;
+
+  navigator.geolocation.clearWatch(watchId);
+  clearInterval(timer);
+  if (wakeLock) { try { await wakeLock.release(); } catch (e) {} wakeLock = null; }
+
+  document.getElementById('btnStart').style.display = 'block';
+  document.getElementById('btnStop').style.display = 'none';
+  document.getElementById('state').textContent = '已结束';
+
+  const duration = Math.round((Date.now() - startedAt) / 1000);
+  const dist = totalDistance();
+
+  // 爬升：把正的高度差加起来
+  let gain = 0;
+  for (let i = 1; i < track.length; i++) {
+    const dz = track[i][2] - track[i - 1][2];
+    if (dz > 0.5) gain += dz;
+  }
+
+  const payload = {
+    started_at: startedAt.toISOString(),
+    title: document.getElementById('title').value.trim() || '运动',
+    sport: document.getElementById('sport').value,
+    distance_m: Math.round(dist),
+    duration_s: duration,
+    elevation_m: Math.round(gain),
+    track: track
+  };
+
+  await upload(payload);
+}
+
+// ============================================================================
+// 上传：失败就放本地队列，联网后补传
+// ============================================================================
+// 新版 Supabase 的 Publishable key（sb_publishable_...）不是 JWT，
+// 只需要 apikey 头；旧版 anon key（eyJ 开头）才要 Authorization。
+function sbHeaders(key, token) {
+  const h = { 'apikey': key, 'x-app-token': token };
+  if (key.startsWith('eyJ')) h['Authorization'] = 'Bearer ' + key;
+  return h;
+}
+
+async function upload(payload) {
+  const url = localStorage.getItem('sb_url');
+  const key = localStorage.getItem('sb_key');
+  const token = localStorage.getItem('sb_token');
+
+  if (!url || !key || !token) { msg('请先填好 Supabase 设置'); return; }
+
+  try {
+    const r = await fetch(url.replace(/\/$/, '') + '/rest/v1/activities', {
+      method: 'POST',
+      headers: Object.assign(sbHeaders(key, token), {
+        'Content-Type': 'application/json',
+        'Prefer': 'return=minimal'
+      }),
+      body: JSON.stringify(payload)
+    });
+
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 120));
+
+    msg('上传成功：' + (payload.distance_m / 1000).toFixed(2) + ' km，' +
+        fmtTime(payload.duration_s), true);
+  } catch (e) {
+    // 离线队列
+    const q = JSON.parse(localStorage.getItem('pending') || '[]');
+    q.push(payload);
+    localStorage.setItem('pending', JSON.stringify(q));
+    msg('上传失败，已存本地（' + q.length + ' 条待传）：' + e.message);
+  }
+}
+
+// 联网时尝试补传
+async function flushPending() {
+  const q = JSON.parse(localStorage.getItem('pending') || '[]');
+  if (!q.length) return;
+  const remain = [];
+  for (const p of q) {
+    try {
+      const url = localStorage.getItem('sb_url');
+      const key = localStorage.getItem('sb_key');
+      const token = localStorage.getItem('sb_token');
+      const r = await fetch(url.replace(/\/$/, '') + '/rest/v1/activities', {
+        method: 'POST',
+        headers: Object.assign(sbHeaders(key, token), {
+          'Content-Type': 'application/json',
+          'Prefer': 'return=minimal'
+        }),
+        body: JSON.stringify(p)
+      });
+      if (!r.ok) remain.push(p);
+    } catch (e) { remain.push(p); }
+  }
+  localStorage.setItem('pending', JSON.stringify(remain));
+  if (remain.length === 0) msg('待传记录已全部上传', true);
+}
+window.addEventListener('online', flushPending);
+flushPending();
+</script>
+</body>
+</html>

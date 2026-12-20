@@ -132,7 +132,15 @@ async function start() {
   watchId = navigator.geolocation.watchPosition(function (pos) {
     const c = pos.coords;
     const t = Math.round((Date.now() - startedAt) / 1000);
-    const p = [c.latitude, c.longitude, c.altitude || 0, t];
+
+    // 高度只在精度够的时候才记录：
+    // 手机 GPS 的高度精度经常差到 ±30 米以上，那种值全是噪声，
+    // 记成 null，后面算爬升时会忽略。
+    const alt = (typeof c.altitude === 'number' &&
+                 (c.altitudeAccuracy == null || c.altitudeAccuracy < 30))
+                ? c.altitude : null;
+
+    const p = [c.latitude, c.longitude, alt, t];
 
     // 过滤明显漂移的点：移动距离 > 30m 且速度 > 10m/s 就丢掉
     if (track.length) {
@@ -152,6 +160,52 @@ async function start() {
   timer = setInterval(refresh, 1000);
 }
 
+// 计算爬升（米）
+//
+// ── 为什么不能直接累加 GPS 高度差 ──────────────────────────────
+// 手机 GPS 的高度误差可达 ±10~30 米，比这次走的 0.36km 还大。
+// 不处理的话走一圈能"爬"出几十上百米。
+//
+// ── 三步处理 ──────────────────────────────────────────────────
+// 1. 先算出每个点的累计距离
+// 2. 按距离窗口平滑：每个点取前后 25 米内的平均高度
+//    （按距离而不是按点数——GPS 采样间隔不均匀）
+// 3. 滞回累加：上升超过 5 米才计入爬升，下降超过 5 米才更新基准
+function elevationGain(points) {
+  if (!points || points.length < 3) return 0;
+
+  // 只保留有高度信息的点（没有高度时上报的是 null）
+  const pts = points.filter(p => typeof p[2] === 'number');
+  if (pts.length < 3) return 0;
+
+  // 1) 累计距离
+  const dist = [0];
+  for (let i = 1; i < pts.length; i++) {
+    dist.push(dist[i - 1] + distance(pts[i - 1], pts[i]));
+  }
+
+  // 2) 按距离窗口（±25m）做滑动平均
+  const W = 25;
+  const sm = [];
+  for (let i = 0; i < pts.length; i++) {
+    let sum = 0, n = 0;
+    for (let j = 0; j < pts.length; j++) {
+      if (Math.abs(dist[j] - dist[i]) <= W) { sum += pts[j][2]; n++; }
+    }
+    sm.push(sum / n);
+  }
+
+  // 3) 滞回：变化要超过 5 米才算数
+  const TH = 5;
+  let gain = 0;
+  let ref = sm[0];
+  for (let i = 1; i < sm.length; i++) {
+    if (sm[i] - ref >= TH) { gain += sm[i] - ref; ref = sm[i]; }
+    else if (ref - sm[i] >= TH) { ref = sm[i]; }
+  }
+  return Math.round(gain);
+}
+
 async function stop() {
   if (!running) return;
   running = false;
@@ -167,12 +221,8 @@ async function stop() {
   const duration = Math.round((Date.now() - startedAt) / 1000);
   const dist = totalDistance();
 
-  // 爬升：把正的高度差加起来
-  let gain = 0;
-  for (let i = 1; i < track.length; i++) {
-    const dz = track[i][2] - track[i - 1][2];
-    if (dz > 0.5) gain += dz;
-  }
+  // 爬升：平滑 + 滞回，避免 GPS 高度噪声被当成爬升
+  const gain = elevationGain(track);
 
   const payload = {
     started_at: startedAt.toISOString(),

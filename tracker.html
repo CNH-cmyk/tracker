@@ -195,8 +195,12 @@ function elevationGain(points) {
     sm.push(sum / n);
   }
 
-  // 3) 滞回：变化要超过 5 米才算数
-  const TH = 5;
+  // 距离太短不算爬升：手机 GPS 高度噪声 ±10~30m，
+  // 1000 米以内的轨迹会把噪声漂移当成爬升。
+  if (dist[dist.length - 1] < 1000) return 0;
+
+  // 3) 滞回：变化要超过 8 米才算数
+  const TH = 8;
   let gain = 0;
   let ref = sm[0];
   for (let i = 1; i < sm.length; i++) {
